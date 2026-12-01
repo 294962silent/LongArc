@@ -861,3 +861,59 @@ Docker 容器峰值来自 274 次 `docker ps` 采样。Scheduler 与真实容器
   任务仍应使用 Harbor 原生 provider。
 - 缓存读比例是 Provider usage 的派生值，不等于完整 KV-cache 命中率。
 - SQLite 面向单主机；任务恢复不等于任意外部副作用 exactly-once。
+
+### E-MEMORY-DREAM-P1：2026-12-01 / 手动 Memory Dreaming：事实审计、纠错与标记过期
+
+- **结论先行**：新增手动、默认 dry-run 的 `MemoryDreamer`，对照 session transcript 审计 active facts，输出 `verify/correct/deprecate/noop`；`--apply` 才写，且写 `memory/dreams/<timestamp>.json` 审计日志。未做自动调度、wiki、层级晋升或硬删除。
+- **改了什么与涉及文件**：
+  - [memory_index.py](../../src/my_agent_core/memory_index.py)：`Fact` 增加 `verified_at`、`confidence`、`status`、`evidence`、`reason`；Markdown frontmatter 支持 `evidence` 列表；`active` 排除 `deprecated`；`sanitized_fact` 脱敏 `reason` 与 evidence quote。
+  - [memory.py](../../src/my_agent_core/memory.py)：`remember` 增加可选审计参数；新增 `verify/correct/deprecate/active_facts`；`correct` 复用 supersede + `history`，同值退化为 `verify`；`deprecate` 只设 `valid_to`/`status`，不删文件；证据按 `(session_id, entry_id, quote)` 去重，最多 5 条。
+  - [memory_dream.py](../../src/my_agent_core/memory_dream.py)：新增 `DreamAction` / `DreamReport` / `MemoryDreamer`；最近会话 transcript 词法证据选择；每条事实一次模型调用；校验 JSON、verdict、confidence、`evidence_entry_ids` 子集；`apply` 逐条隔离失败。
+  - [memory_dream_cli.py](../../src/my_coding_agent/memory_dream_cli.py)：`python -m my_coding_agent.memory_dream_cli`，默认 dry-run，`--apply` 写日志；复用 `resolve_initial_llm`。
+  - [test_memory_dream.py](../../tests/core/test_memory_dream.py)、[test_memory_dream_store.py](../../tests/core/test_memory_dream_store.py)：21 + 19 个离线测试。
+  - [memory.md](../memory.md)：使用说明。
+- **改前 / 改后行为**：
+  - 改前：事实写入后没有离线复核；错误、过期或重复事实只能靠模型主动 `replace/delete` 或人工编辑；没有 `verified/confidence/evidence` 元数据。
+  - 改后：可手动跑一次审计，把 `supported` 标 `verified`、`contradicted` 改写并保留 `history`、`stale` 标记 `deprecated`；所有变更带证据和理由；默认 dry-run，不写盘。
+- **为什么这样做**：借鉴 Anthropic《The components of agent memory》的 dreaming，先补最缺的“对照 transcript 纠错/标记过期”，而不是继续扩大自动写入。P1 保持手动、可审计、可回滚，避免自动 dreaming 的算力和误改风险。
+- **优势与代价**：
+  - 优势：事实可验证、可追溯；不删数据；不改 frozen snapshot；与现有 `MemoryStore`/检索兼容。
+  - 代价：每条事实一次模型调用；证据选择是词法重叠，语义改写可能漏选；默认 dry-run 需要人工确认；没有跨进程锁；没有自动调度/wiki/晋升。
+- **真实验证命令及结果**（2026-12-01，本机 Windows）：
+  - `.venv/Scripts/python.exe -m pytest tests/core/test_memory_dream.py tests/core/test_memory_dream_store.py tests/core/test_memory_markdown.py tests/core/test_memory_retrieval.py -o addopts="" -q`：**49 passed in 1.27s**。
+  - `.venv/Scripts/python.exe -m pytest tests/core/test_memory*.py tests/core/test_agent.py -o addopts="" -q`：**135 passed in 3.69s**。
+  - `python -m my_coding_agent.memory_dream_cli --help`：退出码 0，列出参数。
+  - 目标文件 ruff：`All checks passed!`；全量 `ruff check src tests` 仍有 7 个既有错误，全部在 `tests/experiments/test_context_cache.py`（F401/E402/E741），与本批无关。
+  - 临时目录假 LLM 冒烟：dry-run 只产出 `correct` 建议、不写盘；`run(dry_run=False)` 后 active value 从 `PostgreSQL` 变 `MySQL`，`applied=1`。
+  - 真实模型冒烟（2026-12-01）：`openai/deepseek-v4.1-flash`（OpenCode Go）在临时 workspace 跑 3 条事实。dry-run：`checked=3, applied=0, errors=0`，actions `correct/noop/verify`；`--apply`：`applied=2, errors=0`，`database PostgreSQL→MySQL`（history 保留，`status=verified`, `confidence=0.98`），`test_framework=pytest` 标 verified（`0.99`），`editor=neovim` 无证据 noop；审计日志写入。控制台中文显示为 Windows 编码乱码，但落盘 Markdown 证据为正确 UTF-8 中文。
+- **未完成项 / 限制**：
+  - 已用 OpenCode Go 的 `deepseek-v4.1-flash` 在临时 workspace 做过一次真实冒烟（3 条事实，correct/noop/verify，dry-run + apply 均成功）；未跑 LongMemEval / SWE-bench，不能估计准确率。
+  - 没有自动调度、durable worker、跨进程锁；`--apply` 不应与活跃 Agent 并发。
+  - 没有 wiki、主题页、层级晋升、按目标聚焦、跨会话缺口扫描。
+  - 证据选择词法化；长消息/中间会话可能漏选，退化为 `noop`。
+  - `read_full()` 仍只返回 active 事实；`deprecated` 事实需直接读 Markdown 审计。
+  - prompt injection 防护是证据白名单 + 值校验；若模型服从注入且引用真实 `entry_id`，仍可能写入，需要人工 dry-run 复核。
+- **文件**：`src/my_agent_core/memory.py`、`src/my_agent_core/memory_index.py`、`src/my_agent_core/memory_dream.py`、`src/my_coding_agent/memory_dream_cli.py`、`tests/core/test_memory_dream.py`、`tests/core/test_memory_dream_store.py`、`docs/memory.md`、`docs/phases/PHASE-16.md`。
+
+### E-LONGMEMEVAL-V3-2026-12-01：v3 记忆阅读单轮复跑（96×1）
+
+- **结论先行**：同 96 题、同模型 `deepseek-v4.1-flash`、同官方 judge prompt，v3 单轮 **83.3%（80/96），0 error**。官方 512-token judge 下比 fresh B run 0（82.3%）高 1.0pp（p=1.0），比历史 D0（86.5%）低 3.1pp（p=0.55），均不显著。单轮不能替代历史 3 轮均值 87.5%。
+- **改了什么与涉及文件**：
+  - 未改生产代码；只运行现有 `paired_memory_v3.py`，新增结果文件和 [RESULTS.md](../longmemeval/RESULTS.md) 的 2026-12-01 单轮复跑段。
+  - 结果文件：`experiments/longmemeval/results/memv3_live_s_pt16_r1.jsonl`、`.summary.json`、`.contexts.json`、`memv3_live_s_pt16_r1_vs_freshB.json`；另有 6 题 smoke 文件 `memv3_live_smoke_pt1_r1.*`。
+- **配置**：`--dataset s --per-type 16 --runs 1 --preference-mode no_evidence --concurrency 4`；模型 `deepseek-v4.1-flash`，OpenCode Go 网关；judge 与回答同模型、官方 prompt、`max_tokens=512`；凭据通过 `AuthManager` 注入环境变量，未打印 key。
+- **真实验证命令及结果**（2026-12-01，本机 Windows）：
+  - 6 题 smoke：`--per-type 1 --runs 1 --concurrency 2` → **6/6，0 error，257s**；answer prompt 80,813，extraction 113,598。
+  - 96 题单轮：`--per-type 16 --runs 1 --concurrency 4` → **80/96 = 83.3%，0 error，1981.6s**；answer prompt 1,295,712（13,497/题），extraction 1,865,494（19,432/题），total prompt **32,929/题/轮**；注入字符均值 59,890；latency p50 5.69s / p95 18.05s。
+  - 分题型：KU 14/16（87.5%）、multi 12/16（75.0%）、assistant 16/16（100%）、preference 10/16（62.5%）、single-user 13/16（81.25%）、temporal 15/16（93.75%）。
+  - 配对：vs fresh B run 0 82.3% → +1.0pp，CI [-5.2,+7.3]，McNemar p=1.0；vs D0 86.5% → -3.1pp，p=0.55。
+  - judge 敏感性：5 个 preference false 的 judge 输出 2,494–2,886 字符，在 512 token 被截断；同官方 prompt、`max_tokens=2048` 复判得到 3 No / 2 Yes（`32260d93`、`35a27287` 翻 yes），修正后 **82/96 = 85.4%**，preference 12/16（75.0%）；修正后 vs B0 +3.1pp（p=0.51）、vs D0 -1.0pp（p=1.0）。**85.4% 是敏感性分析，不是官方协议分。**
+- **为什么这样做**：用户要求跑真实 LongMemEval；先确认既有 87.5% 3 轮结果在当日模型/网关上是否复现。单轮用于漂移检查，不把单轮结果冒充 3 轮均值。
+- **优势与代价**：
+  - 优势：96 题全量、0 error；token/题与历史 D 几乎一致（32,929 vs 32,989）；单轮结果与 D0/B0 的差异都不显著。
+  - 代价：只跑 1 轮，无法估计 run-to-run 方差；preference judge 截断带来约 2.1pp 的测量偏差；同模型 judge 有自偏好；未接生产 `MemoryStore`。
+- **未完成项 / 限制**：
+  - 要对齐历史 3 轮均值，还需补 2 轮（约 66 分钟）；本次未自动继续，避免未经确认扩大 API 成本。
+  - judge 输出长度是显著方差源；后续应固定更高 `max_tokens` 或强制只输出 yes/no，并重跑历史 3 轮做一致口径。
+  - 未跑完整 500 题；未做 judge 敏感性全量复判；未接生产记忆路径。
+- **文件**：`experiments/longmemeval/RESULTS.md`、`experiments/longmemeval/results/memv3_live_s_pt16_r1*`。未提交、未推送。

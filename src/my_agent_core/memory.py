@@ -13,12 +13,15 @@ from copy import deepcopy
 import tempfile
 from datetime import date
 from pathlib import Path
-from typing import Literal
+from typing import Any, Iterable, Literal
 
 from my_agent_core.memory_index import (
     Fact,
     MemoryIndex,
+    clamp_confidence,
     load_facts_from_dir,
+    normalize_evidence,
+    normalize_status,
     parse_fact_line,
     save_fact,
     sanitized_fact,
@@ -32,8 +35,24 @@ from my_agent_core.memory_safety import redact_memory_text, redact_memory_value
 ENTRY_DELIMITER = "\n§\n"
 MEMORY_CHAR_LIMIT = 2200
 USER_CHAR_LIMIT = 1375
+MAX_EVIDENCE_PER_FACT = 5
 
 TargetType = Literal["memory", "user"]
+
+
+def _merge_evidence(existing: Iterable[Any], incoming: Iterable[Any]) -> list[dict[str, Any]]:
+    """Dedupe evidence by (session_id, entry_id, quote) and keep the newest five."""
+    merged: list[dict[str, Any]] = []
+    seen: set[tuple[Any, Any, Any]] = set()
+    existing_items = list(existing) if existing else []
+    incoming_items = list(incoming) if incoming else []
+    for item in normalize_evidence(existing_items) + normalize_evidence(incoming_items):
+        marker = (item.get("session_id"), item.get("entry_id"), item.get("quote"))
+        if marker in seen:
+            continue
+        seen.add(marker)
+        merged.append(item)
+    return merged[-MAX_EVIDENCE_PER_FACT:]
 
 
 class MemoryStore:
@@ -263,6 +282,24 @@ class MemoryStore:
             save_fact(self.facts_dir, fact)
         self._index = MemoryIndex(self._entries, self._facts)
 
+    def active_facts(self) -> list[Fact]:
+        """Return a snapshot of currently active facts for auditing/inspection."""
+        return [f for f in self._facts if f.active]
+
+    def _persist_fact(self, fact: Fact) -> None:
+        """Persist one identity; restore the previous file if the atomic write fails."""
+        path = fact_path(self.facts_dir, fact)
+        previous = path.read_text(encoding="utf-8") if path.exists() else None
+        try:
+            save_fact(self.facts_dir, fact)
+        except BaseException:
+            if previous is None:
+                if path.exists():
+                    path.unlink()
+            else:
+                atomic_write_text(path, previous)
+            raise
+
     def remember(
         self,
         key: str,
@@ -271,6 +308,11 @@ class MemoryStore:
         valid_from: str | None = None,
         importance: float = 0.6,
         source: str | None = None,
+        confidence: float | None = None,
+        evidence: Iterable[dict[str, Any]] = (),
+        reason: str | None = None,
+        status: str = "active",
+        verified_at: str | None = None,
     ) -> str:
         """写入一条结构化事实；同 (subject, key) 的旧事实自动失效。"""
         if not value.strip():
@@ -286,7 +328,13 @@ class MemoryStore:
             valid_from=(valid_from or "").strip() or date.today().isoformat(),
             importance=importance,
             source=redact_memory_text(source) if source else None,
+            confidence=clamp_confidence(confidence),
+            status=normalize_status(status),
+            evidence=_merge_evidence((), evidence),
+            reason=redact_memory_text(reason) if reason else None,
+            verified_at=(verified_at or "").strip() or None,
         )
+        fact = sanitized_fact(fact)
         if any(
             old.active and (old.subject, old.key, old.value) == (fact.subject, fact.key, fact.value)
             for old in self._facts
@@ -302,6 +350,7 @@ class MemoryStore:
                 and old.value != fact.value
             ):
                 old.valid_to = fact.valid_from
+                old.status = "superseded"
                 # 旧值压进新事实的 history，Markdown 里能直接看到变更链
                 fact.history.insert(
                     0,
@@ -337,6 +386,119 @@ class MemoryStore:
         if superseded:
             return f"Remembered {fact.key}={fact.value}; superseded {len(superseded)} older value(s)."
         return f"Remembered {fact.key}={fact.value}."
+
+    def verify(
+        self,
+        key: str,
+        subject: str = "user",
+        *,
+        confidence: float | None = 1.0,
+        evidence: Iterable[dict[str, Any]] = (),
+        verified_at: str | None = None,
+        reason: str | None = None,
+    ) -> str:
+        """Mark the current active fact as verified without creating a new fact."""
+        key, subject = self._identity(key, subject)
+        candidate = deepcopy(self._facts)
+        target = next(
+            (f for f in reversed(candidate) if f.active and (f.subject, f.key) == (subject, key)),
+            None,
+        )
+        if target is None:
+            return "Memory fact not found."
+        target.verified_at = (verified_at or "").strip() or date.today().isoformat()
+        target.confidence = clamp_confidence(confidence)
+        target.status = "verified"
+        if reason is not None:
+            target.reason = redact_memory_text(reason)
+        target.evidence = _merge_evidence(target.evidence, evidence)
+        updated = sanitized_fact(target)
+        for index, item in enumerate(candidate):
+            if item is target:
+                candidate[index] = updated
+                break
+        self._persist_fact(updated)
+        self._facts = candidate
+        self._index = MemoryIndex(self._entries, self._facts)
+        return f"Verified {updated.key}={updated.value}."
+
+    def correct(
+        self,
+        key: str,
+        new_value: str,
+        subject: str = "user",
+        *,
+        confidence: float | None = 1.0,
+        evidence: Iterable[dict[str, Any]] = (),
+        reason: str | None = None,
+        valid_from: str | None = None,
+        source: str | None = "dream",
+        verified_at: str | None = None,
+    ) -> str:
+        """Replace an active value through the normal supersede path, keeping history."""
+        key, subject = self._identity(key, subject)
+        clean_value = redact_memory_value(key, (new_value or "").strip())
+        if not clean_value:
+            return "key and value cannot be empty."
+        active = [f for f in self._facts if f.active and (f.subject, f.key) == (subject, key)]
+        if not active:
+            return "Memory fact not found."
+        if active[-1].value == clean_value:
+            return self.verify(
+                key,
+                subject,
+                confidence=confidence,
+                evidence=evidence,
+                reason=reason,
+            )
+        result = self.remember(
+            key,
+            clean_value,
+            subject=subject,
+            valid_from=valid_from,
+            source=source,
+            confidence=confidence,
+            evidence=evidence,
+            reason=reason,
+            status="verified",
+            verified_at=(verified_at or "").strip() or date.today().isoformat(),
+        )
+        if result.startswith("Remembered "):
+            return "Corrected " + result[len("Remembered ") :]
+        return result
+
+    def deprecate(
+        self,
+        key: str,
+        subject: str = "user",
+        *,
+        reason: str | None = None,
+        evidence: Iterable[dict[str, Any]] = (),
+        valid_to: str | None = None,
+    ) -> str:
+        """Retire the active fact without deleting its file or history."""
+        key, subject = self._identity(key, subject)
+        candidate = deepcopy(self._facts)
+        target = next(
+            (f for f in reversed(candidate) if f.active and (f.subject, f.key) == (subject, key)),
+            None,
+        )
+        if target is None:
+            return "Memory fact not found."
+        target.valid_to = (valid_to or "").strip() or date.today().isoformat()
+        target.status = "deprecated"
+        if reason is not None:
+            target.reason = redact_memory_text(reason)
+        target.evidence = _merge_evidence(target.evidence, evidence)
+        updated = sanitized_fact(target)
+        for index, item in enumerate(candidate):
+            if item is target:
+                candidate[index] = updated
+                break
+        self._persist_fact(updated)
+        self._facts = candidate
+        self._index = MemoryIndex(self._entries, self._facts)
+        return f"Deprecated {updated.key}={updated.value}; no longer retrieved."
 
     def read_full(self, key: str, subject: str = "user") -> str:
         """Return one exact active fact and all metadata/history, never a path."""

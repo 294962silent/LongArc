@@ -88,6 +88,44 @@ def _today() -> str:
     return date.today().isoformat()
 
 
+FACT_STATUSES = ("active", "verified", "unverified", "deprecated", "superseded")
+_EVIDENCE_FIELDS = ("session_id", "entry_id", "role", "quote")
+
+
+def normalize_status(value: Any) -> str:
+    """Unknown status values fall back to active for old or hand-edited files."""
+    status = str(value or "active")
+    return status if status in FACT_STATUSES else "active"
+
+
+def clamp_confidence(value: Any) -> float | None:
+    """Clamp audit confidence to [0, 1]; None means never audited."""
+    if value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return max(0.0, min(1.0, number))
+
+
+def normalize_evidence(items: Any) -> list[dict[str, Any]]:
+    """Keep evidence entries as plain {session_id, entry_id, role, quote} dicts."""
+    if not isinstance(items, (list, tuple)):
+        return []
+    normalized: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        normalized.append(
+            {
+                field_name: (str(item[field_name]) if item.get(field_name) is not None else None)
+                for field_name in _EVIDENCE_FIELDS
+            }
+        )
+    return normalized
+
+
 @dataclass
 class Fact:
     """一条原子事实，带时序有效性。"""
@@ -100,10 +138,15 @@ class Fact:
     importance: float = 0.6
     source: str | None = None
     history: list[dict[str, Any]] = field(default_factory=list)
+    verified_at: str | None = None
+    confidence: float | None = None
+    status: str = "active"
+    evidence: list[dict[str, Any]] = field(default_factory=list)
+    reason: str | None = None
 
     @property
     def active(self) -> bool:
-        return self.valid_to is None
+        return self.valid_to is None and self.status != "deprecated"
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -115,6 +158,11 @@ class Fact:
             "importance": self.importance,
             "source": self.source,
             "history": list(self.history),
+            "verified_at": self.verified_at,
+            "confidence": self.confidence,
+            "status": self.status,
+            "evidence": [dict(item) for item in self.evidence],
+            "reason": self.reason,
         }
 
     @classmethod
@@ -133,12 +181,18 @@ class Fact:
             importance=max(0.0, min(1.0, importance)),
             source=(str(data["source"]) if data.get("source") else None),
             history=[h for h in history if isinstance(h, dict)] if isinstance(history, list) else [],
+            verified_at=(str(data["verified_at"]) if data.get("verified_at") else None),
+            confidence=clamp_confidence(data.get("confidence")),
+            status=normalize_status(data.get("status")),
+            evidence=normalize_evidence(data.get("evidence")),
+            reason=(str(data["reason"]) if data.get("reason") else None),
         )
 
     def render(self) -> str:
         span = self.valid_from or "?"
         if self.valid_to:
-            return f"- [{span} → {self.valid_to}] {self.key}: {self.value} (superseded)"
+            label = "deprecated" if self.status == "deprecated" else "superseded"
+            return f"- [{span} → {self.valid_to}] {self.key}: {self.value} ({label})"
         return f"- [{span}] {self.key}: {self.value}"
 
     def text(self) -> str:
@@ -343,6 +397,10 @@ def _yaml_scalar(value: Any) -> str:
     return json.dumps("" if value is None else str(value), ensure_ascii=False)
 
 
+def _yaml_optional(value: Any) -> str:
+    return _yaml_scalar(value) if value is not None else "null"
+
+
 def _parse_scalar(raw: str) -> str:
     text = raw.strip()
     try:
@@ -367,6 +425,10 @@ def fact_to_markdown(fact: Fact) -> str:
         f"valid_to: {_yaml_scalar(fact.valid_to) if fact.valid_to else 'null'}",
         f"importance: {fact.importance}",
         f"source: {_yaml_scalar(fact.source) if fact.source else 'null'}",
+        f"verified_at: {_yaml_optional(fact.verified_at)}",
+        f"confidence: {fact.confidence if fact.confidence is not None else 'null'}",
+        f"status: {_yaml_scalar(fact.status)}",
+        f"reason: {_yaml_optional(fact.reason)}",
     ]
     if fact.history:
         lines.append("history:")
@@ -377,6 +439,13 @@ def fact_to_markdown(fact: Fact) -> str:
             lines.append(
                 f"    source: {_yaml_scalar(item.get('source')) if item.get('source') is not None else 'null'}"
             )
+    if fact.evidence:
+        lines.append("evidence:")
+        for item in fact.evidence:
+            lines.append(f"  - session_id: {_yaml_optional(item.get('session_id'))}")
+            lines.append(f"    entry_id: {_yaml_optional(item.get('entry_id'))}")
+            lines.append(f"    role: {_yaml_optional(item.get('role'))}")
+            lines.append(f"    quote: {_yaml_optional(item.get('quote'))}")
     lines.append("---")
     lines.append("")
     lines.append(f"# {fact.key}")
@@ -395,15 +464,19 @@ def markdown_to_fact(text: str) -> Fact | None:
     header = parts[1]
     data: dict[str, Any] = {}
     history: list[dict[str, Any]] = []
+    evidence: list[dict[str, Any]] = []
     current: dict[str, Any] | None = None
+    current_list: list[dict[str, Any]] | None = None
     for raw in header.splitlines():
         line = raw.rstrip()
         if not line.strip():
             continue
         stripped = line.lstrip()
         if stripped.startswith("- "):
+            if current_list is None:
+                current_list = history
             current = {}
-            history.append(current)
+            current_list.append(current)
             key, _, val = stripped[2:].partition(":")
             current[key.strip()] = None if val.strip() == "null" else _parse_scalar(val)
             continue
@@ -414,8 +487,14 @@ def markdown_to_fact(text: str) -> Fact | None:
         if ":" in line:
             key, _, val = line.partition(":")
             key, val = key.strip(), val.strip()
+            current = None
             if key == "history":
+                current_list = history
                 continue
+            if key == "evidence":
+                current_list = evidence
+                continue
+            current_list = None
             if val == "null":
                 data[key] = None
             elif key == "importance":
@@ -423,11 +502,16 @@ def markdown_to_fact(text: str) -> Fact | None:
                     data[key] = float(val)
                 except ValueError:
                     data[key] = 0.6
+            elif key == "confidence":
+                try:
+                    data[key] = float(_parse_scalar(val))
+                except ValueError:
+                    data[key] = None
             else:
                 data[key] = _parse_scalar(val)
     if not data.get("key") or data.get("value") in (None, ""):
         return None
-    return Fact.from_dict({**data, "history": history})
+    return Fact.from_dict({**data, "history": history, "evidence": evidence})
 
 
 def load_facts_from_dir(root: Path) -> list[Fact]:
@@ -463,6 +547,12 @@ def sanitized_fact(fact: Fact) -> Fact:
 
     data = clean(deepcopy(fact.as_dict()))
     data["value"] = redact_memory_value(fact.key, data["value"])
+    if data.get("reason"):
+        data["reason"] = redact_memory_text(data["reason"])
+    for item in data["evidence"]:
+        quote = item.get("quote")
+        if isinstance(quote, str):
+            item["quote"] = redact_memory_text(quote)
     for item in data["history"]:
         if "value" in item:
             item["value"] = redact_memory_value(fact.key, str(item["value"]))
